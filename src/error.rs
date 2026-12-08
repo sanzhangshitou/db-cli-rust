@@ -66,7 +66,7 @@ impl CliError {
         let mut e = Self::new(
             QUERY_DENIED,
             message,
-            "dbcli 为只读工具，已阻止修改数据；请将 error.manual_sql 交给用户手动执行",
+            "默认只读，已阻止未放行的操作；确需执行请显式传 --allow-ops <类别>（dql,dml,ddl,dcl,tcl,utility 或 all），或将 error.manual_sql 交给用户手动执行",
         );
         // `Some(...)` 把 String 包进 Option，表示“有值”。
         e.manual_sql = Some(manual_sql.to_string());

@@ -10,6 +10,9 @@ pub const MAX_ROWS_LIMIT: i64 = 10000;
 pub const DEFAULT_TIMEOUT: i64 = 30;
 pub const TIMEOUT_LIMIT: i64 = 300;
 
+/// `--allow-ops` 支持的 SQL 操作类别；`all` 表示全部类别。
+pub const ALLOW_OPS: [&str; 7] = ["dql", "dml", "ddl", "dcl", "tcl", "utility", "all"];
+
 /// 规范化后的配置，字段都是拥有所有权的 `String` / 整数，
 /// 不依赖命令行参数的临时值，可以自由跨模块传递。
 ///
@@ -29,7 +32,11 @@ pub struct Config {
     pub format: String,
     pub max_rows: usize,
     pub timeout: u64,
+    /// 为 true 时驱动会在会话层再设置只读限制。
+    /// SQL 类型未传 `--allow-ops`（或仅传 dql）时为 true；Redis 恒为 false。
     pub read_only: bool,
+    /// 规范化后的 `--allow-ops` 列表，取值 dql/dml/ddl/dcl/tcl/utility/all。
+    pub allow_ops: Vec<String>,
 }
 
 /// 命令行原始参数。
@@ -56,6 +63,8 @@ pub struct RawOptions {
     pub format: Option<String>,
     pub max_rows: i64,
     pub timeout: i64,
+    /// `--allow-ops` 的原始值，逗号分隔；空字符串表示只读。
+    pub allow_ops: Option<String>,
 }
 
 /// 校验原始参数并应用按类型区分的默认值。
@@ -166,6 +175,22 @@ pub fn normalize(raw: &RawOptions) -> Result<Config, String> {
         ));
     }
 
+    // --allow-ops：空表示默认只读；未知取值或空项属于参数错误。
+    let allow_ops = normalize_allow_ops(raw.allow_ops.as_deref().unwrap_or(""))?;
+
+    // Redis 不参与分类，所有非空命令默认放行，会话级只读对它无意义。
+    // SQL 只要放行了任意非 dql 类别（含 all），就关闭会话级只读。
+    let read_only = if db_type == "redis" {
+        false
+    } else {
+        !allow_ops.iter().any(|op| {
+            matches!(
+                op.as_str(),
+                "dml" | "ddl" | "dcl" | "tcl" | "utility" | "all"
+            )
+        })
+    };
+
     // 结构体简写：字段名和变量名同名时，可只写一次。
     Ok(Config {
         db_type,
@@ -180,9 +205,40 @@ pub fn normalize(raw: &RawOptions) -> Result<Config, String> {
         // `as` 做整数类型转换。这里都已在上面校验过非负。
         max_rows: raw.max_rows as usize,
         timeout: raw.timeout as u64,
-        // 安全要求：无论用户是否传 --read-only，这里都强制为 true。
-        read_only: true,
+        read_only,
+        allow_ops,
     })
+}
+
+/// 解析逗号分隔的 `--allow-ops` 取值。
+///
+/// - `raw` 为空：返回空 `Vec`，表示默认只读；
+/// - 允许 `dql`、`dml`、`ddl`、`dcl`、`tcl`、`utility`、`all`；
+/// - 返回去重、小写、去空白后的列表；空项或未知取值返回错误。
+///
+/// @author 张磊
+pub fn normalize_allow_ops(raw: &str) -> Result<Vec<String>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut ops: Vec<String> = Vec::with_capacity(ALLOW_OPS.len());
+    for part in raw.split(',') {
+        let op = part.trim().to_lowercase();
+        if op.is_empty() {
+            return Err("--allow-ops contains an empty value".to_string());
+        }
+        if !ALLOW_OPS.contains(&op.as_str()) {
+            return Err(format!(
+                "unsupported --allow-ops value {part:?} (want dql, dml, ddl, dcl, tcl, utility or all)"
+            ));
+        }
+        if !ops.contains(&op) {
+            ops.push(op);
+        }
+    }
+    Ok(ops)
 }
 
 // `#[cfg(test)]` 表示只在测试构建时编译这个模块。
@@ -214,7 +270,8 @@ mod tests {
         assert_eq!(cfg.port, 0); // sqlite 忽略端口
         assert_eq!(cfg.host, "");
         assert_eq!(cfg.user, "");
-        assert!(cfg.read_only); // 永远只读
+        assert!(cfg.read_only); // 默认只读
+        assert!(cfg.allow_ops.is_empty());
     }
 
     #[test]
@@ -287,6 +344,65 @@ mod tests {
             // expect()：成功时取值，失败时 panic 并显示给定消息。
             let cfg = normalize(&raw).expect("normalize");
             assert_eq!(cfg.port, want);
+        }
+    }
+
+    #[test]
+    fn allow_ops_default_read_only() {
+        let cfg = normalize(&base()).expect("normalize");
+        assert!(cfg.read_only);
+        assert!(cfg.allow_ops.is_empty());
+    }
+
+    #[test]
+    fn allow_ops_normalizes_case_and_duplicates() {
+        let mut raw = base();
+        raw.allow_ops = Some(" DML , dml ".to_string());
+        let cfg = normalize(&raw).expect("normalize");
+        assert!(!cfg.read_only);
+        assert_eq!(cfg.allow_ops.len(), 1);
+        assert_eq!(cfg.allow_ops[0], "dml");
+    }
+
+    #[test]
+    fn allow_ops_dql_keeps_session_read_only() {
+        let mut raw = base();
+        raw.allow_ops = Some("dql".to_string());
+        let cfg = normalize(&raw).expect("normalize");
+        assert!(cfg.read_only);
+    }
+
+    #[test]
+    fn allow_ops_write_categories_disable_session_read_only() {
+        for op in ["dml", "ddl", "dcl", "tcl", "utility", "all"] {
+            let mut raw = base();
+            raw.allow_ops = Some(op.to_string());
+            let cfg = normalize(&raw).expect("normalize");
+            assert!(!cfg.read_only, "{op} should disable session read-only");
+        }
+    }
+
+    #[test]
+    fn redis_is_never_session_read_only() {
+        let mut raw = base();
+        raw.db_type = Some("redis".to_string());
+        raw.host = Some("127.0.0.1".to_string());
+        raw.database = Some(String::new());
+        let cfg = normalize(&raw).expect("normalize");
+        assert!(!cfg.read_only);
+    }
+
+    #[test]
+    fn allow_ops_rejects_unknown_and_empty() {
+        for (raw_value, want) in [
+            ("dml,drop", "--allow-ops"),
+            ("dml,,ddl", "empty"),
+            ("redis", "--allow-ops"),
+        ] {
+            let mut raw = base();
+            raw.allow_ops = Some(raw_value.to_string());
+            let err = normalize(&raw).unwrap_err();
+            assert!(err.contains(want), "{raw_value}: {err}");
         }
     }
 }

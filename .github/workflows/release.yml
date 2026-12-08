@@ -1,0 +1,85 @@
+name: release
+
+# 推送任意标签即触发：构建 Linux/Windows 二进制并自动创建 Release 附件
+on:
+  push:
+    tags:
+      - '*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 添加交叉编译目标
+        run: rustup target add aarch64-unknown-linux-gnu x86_64-pc-windows-gnu
+
+      - name: 安装交叉链接器
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu gcc-mingw-w64-x86-64
+
+      - name: 运行测试
+        run: cargo test --all-targets --locked
+
+      - name: 交叉编译
+        env:
+          # rusqlite 使用 bundled 特性，需要为目标平台指定 C 编译器与链接器
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target x86_64-unknown-linux-gnu
+          cargo build --release --locked --target aarch64-unknown-linux-gnu
+          cargo build --release --locked --target x86_64-pc-windows-gnu
+
+      - name: 打包并生成校验和
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist bin/linux-amd64 bin/linux-arm64 bin/windows-amd64
+          cp target/x86_64-unknown-linux-gnu/release/dbcli bin/linux-amd64/
+          cp target/aarch64-unknown-linux-gnu/release/dbcli bin/linux-arm64/
+          cp target/x86_64-pc-windows-gnu/release/dbcli.exe bin/windows-amd64/
+          for dir in bin/linux-amd64 bin/linux-arm64 bin/windows-amd64; do
+            cp README.md LICENSE "$dir/"
+          done
+          # Linux：tar.gz，解压后得到 dbcli 可执行文件
+          tar -czf "dist/dbcli-linux-amd64-${TAG}.tar.gz" -C bin/linux-amd64 dbcli README.md LICENSE
+          tar -czf "dist/dbcli-linux-arm64-${TAG}.tar.gz" -C bin/linux-arm64 dbcli README.md LICENSE
+          # Windows：zip，根目录为 dbcli.exe
+          zip -j -q "dist/dbcli-windows-amd64-${TAG}.zip" bin/windows-amd64/dbcli.exe bin/windows-amd64/README.md bin/windows-amd64/LICENSE
+          # 校验和
+          (cd dist && sha256sum dbcli-* > checksums.txt)
+          ls -lh dist
+
+      - name: 创建 Release 并上传附件
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # 标签含 -rc/-beta 等后缀时标记为预发布
+          flags=()
+          if [[ "$TAG" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" dist/* \
+            --title "$TAG" \
+            --generate-notes \
+            "${flags[@]}"

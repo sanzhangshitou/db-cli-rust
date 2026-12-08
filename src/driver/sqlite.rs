@@ -151,7 +151,7 @@ fn classify_sqlite(err: rusqlite::Error) -> CliError {
                 ErrorCode::ReadOnly => CliError::new(
                     QUERY_DENIED,
                     text,
-                    "数据库处于只读状态，去掉 --read-only 才能写入",
+                    "数据库处于只读状态；确需写入请传 --allow-ops dml 或 ddl",
                 ),
                 ErrorCode::CannotOpen | ErrorCode::NotADatabase => CliError::new(
                     INVALID_ARGS,

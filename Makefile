@@ -1,6 +1,6 @@
 CARGO := cargo
 
-.PHONY: all build test fmt fmt-check clippy lint clean run
+.PHONY: all build test fmt fmt-check clippy lint check clean run
 
 all: build
 
@@ -20,6 +20,8 @@ clippy:
 	$(CARGO) clippy --all-targets -- -D warnings
 
 lint: fmt-check clippy
+
+check: lint test
 
 clean:
 	$(CARGO) clean

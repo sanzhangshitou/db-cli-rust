@@ -91,6 +91,10 @@ struct Cli {
     )]
     read_only: Option<bool>,
 
+    // --allow-ops：逗号分隔的 SQL 操作类别；不传则 SQL 严格只读。
+    #[arg(long = "allow-ops")]
+    allow_ops: Option<String>,
+
     // 自定义 help/schema 开关，使用 SetTrue action（出现即为 true）。
     #[arg(short = 'h', long = "help", action = clap::ArgAction::SetTrue)]
     help: bool,
@@ -189,7 +193,8 @@ fn execute(args: &[String], stdin: &mut dyn BufRead, out: &mut dyn Write, tty: b
         return 0;
     }
 
-    // 只读永远强制开启；这里显式表明该参数被解析但不使用，避免未使用警告。
+    // --read-only 仅为兼容旧调用保留，实际是否可写由 --allow-ops 决定；
+    // 这里显式表明该参数被解析但不使用，避免未使用警告。
     let _ = cli.read_only;
 
     let password = match resolve_password(cli.pwd.as_deref(), cli.pwd_file.as_deref(), stdin) {
@@ -215,6 +220,7 @@ fn execute(args: &[String], stdin: &mut dyn BufRead, out: &mut dyn Write, tty: b
         format: cli.format,
         max_rows: cli.max_rows,
         timeout: cli.timeout,
+        allow_ops: cli.allow_ops,
     };
 
     let cfg = match config::normalize(&raw) {
@@ -225,8 +231,10 @@ fn execute(args: &[String], stdin: &mut dyn BufRead, out: &mut dyn Write, tty: b
         }
     };
 
-    // 只读校验在建立连接之前进行：写语句不会碰到数据库。
-    if let Err(msg) = guard::check(&cfg.db_type, &cfg.query) {
+    // 只读校验在建立连接之前进行：未放行的写语句不会碰到数据库。
+    // 默认只读；传 --allow-ops 后仅放开指定类别。
+    // 被拒绝时把原始 SQL 放进 manual_sql，供 Agent 提示用户手动执行。
+    if let Err(msg) = guard::check_with_ops(&cfg.db_type, &cfg.query, &cfg.allow_ops) {
         let _ = output::write_failure(out, &CliError::denied(msg, &cfg.query));
         return 1;
     }
@@ -366,6 +374,7 @@ mod tests {
             max_rows: 1000,
             timeout: 10,
             read_only,
+            allow_ops: Vec::new(),
         }
     }
 
@@ -395,6 +404,18 @@ mod tests {
             .expect("read-only");
         assert_eq!(ro["default"], true);
 
+        let allow_ops = args
+            .iter()
+            .find(|a| a["name"] == "allow-ops")
+            .expect("allow-ops");
+        assert_eq!(allow_ops["default"], "read-only");
+        assert_eq!(allow_ops["enum"][1], "dml");
+        assert!(allow_ops["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_uppercase()
+            .contains("READ-ONLY"));
+
         let (code, out) = run_args(&["--schema"]);
         assert_eq!(code, 0);
         let doc: Value = serde_json::from_str(&out).expect("schema json");
@@ -410,7 +431,9 @@ mod tests {
         let (code, out) = run_args(&["--help", "--format", "text"]);
         assert_eq!(code, 0);
         assert!(out.contains("USAGE"), "{out}");
-        assert!(out.contains("dbcli v0.3.0"), "{out}");
+        assert!(out.contains("dbcli v1.0.1"), "{out}");
+        assert!(out.contains("SQL READ-ONLY BY DEFAULT"), "{out}");
+        assert!(out.contains("--allow-ops"), "{out}");
     }
 
     #[test]
@@ -506,6 +529,91 @@ mod tests {
         assert_eq!(code, 0);
         let doc: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(doc["rows"][0][0], "alice");
+    }
+
+    #[test]
+    fn allow_ops_enables_writes_by_category() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_db_path(&dir);
+        seed(
+            &path,
+            &[
+                "create table t(id integer primary key, name text)",
+                "insert into t(id, name) values (1, 'alice')",
+            ],
+        );
+
+        // 放行 dml 后可以写入。
+        let (code, out) = run_args(&[
+            "-t",
+            "sqlite",
+            "-d",
+            &path,
+            "--allow-ops",
+            "dml",
+            "-q",
+            "insert into t(id, name) values (2, 'bob')",
+        ]);
+        assert_eq!(code, 0, "{out}");
+
+        let (code, out) = run_args(&[
+            "-t",
+            "sqlite",
+            "-d",
+            &path,
+            "-q",
+            "select name from t order by id",
+        ]);
+        assert_eq!(code, 0, "{out}");
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(doc["rows"][1][0], "bob");
+
+        // dml 不包含 ddl：建表仍被拒绝，并返回 manual_sql。
+        let (code, out) = run_args(&[
+            "-t",
+            "sqlite",
+            "-d",
+            &path,
+            "--allow-ops",
+            "dml",
+            "-q",
+            "create table x(id integer)",
+        ]);
+        assert_eq!(code, 1, "{out}");
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(doc["error"]["code"], "QUERY_DENIED");
+        assert!(!doc["error"]["manual_sql"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty());
+
+        // all 放开 DDL。
+        let (code, out) = run_args(&[
+            "-t",
+            "sqlite",
+            "-d",
+            &path,
+            "--allow-ops",
+            "all",
+            "-q",
+            "create table x(id integer)",
+        ]);
+        assert_eq!(code, 0, "{out}");
+
+        // 非法取值属于参数错误。
+        let (code, out) = run_args(&[
+            "-t",
+            "sqlite",
+            "-d",
+            &path,
+            "--allow-ops",
+            "bogus",
+            "-q",
+            "select 1",
+        ]);
+        assert_eq!(code, 2, "{out}");
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(doc["error"]["code"], "INVALID_ARGS");
     }
 
     #[test]

@@ -44,13 +44,22 @@ impl Driver for MySQLDriver {
         let mut conn = mysql::Conn::new(opts).map_err(|e| classify_mysql(&e, Stage::Open))?;
 
         // 会话级加固：只读事务、服务端行数上限、服务端执行时间上限。
+        // 默认只读；传 --allow-ops dml/ddl 等写类别后不再设置会话只读。
         // 某些版本/分支（如 MariaDB）可能不认识 MAX_EXECUTION_TIME，
         // 这里用 `let _ =` 忽略错误，作为 best-effort 第二道防线。
-        for stmt in [
-            "SET SESSION TRANSACTION READ ONLY".to_string(),
-            format!("SET SESSION sql_select_limit = {}", cfg.max_rows + 1),
-            format!("SET SESSION MAX_EXECUTION_TIME = {}", cfg.timeout * 1000),
-        ] {
+        let mut stmts = Vec::with_capacity(3);
+        if cfg.read_only {
+            stmts.push("SET SESSION TRANSACTION READ ONLY".to_string());
+        }
+        stmts.push(format!(
+            "SET SESSION sql_select_limit = {}",
+            cfg.max_rows + 1
+        ));
+        stmts.push(format!(
+            "SET SESSION MAX_EXECUTION_TIME = {}",
+            cfg.timeout * 1000
+        ));
+        for stmt in stmts {
             let _ = conn.query_drop(stmt);
         }
 

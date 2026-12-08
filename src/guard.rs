@@ -1,84 +1,197 @@
-//! 只读白名单校验。
+//! SQL 操作分类校验；Redis 仅校验命令非空。
 //!
 //! 这是纯函数模块：输入查询字符串，输出 `Result<(), String>`。
 //! 成功时 `Ok(())`（`()` 是“空元组”，表示没有额外返回值）；
 //! 失败时 `Err(原因)`，由调用方转换成 QUERY_DENIED。
 
-/// 根据数据库类型选择 SQL 或 Redis 的校验规则。
+/// 根据数据库类型选择校验规则，等价于未传 `--allow-ops`（严格只读）。
+///
+/// 生产路径统一调用 `check_with_ops`；这里保留给测试构造“默认只读”场景。
+#[cfg(test)]
 pub fn check(db_type: &str, query: &str) -> Result<(), String> {
-    // if/else 也是表达式，两个分支都返回 Result，因此可以直接作为函数返回值。
+    check_with_ops(db_type, query, &[])
+}
+
+/// 按 `--allow-ops` 放开指定类别的 SQL 操作。
+///
+/// - `db_type`：数据库类型；
+/// - `query`：待执行的 SQL 或 Redis 命令；
+/// - `allow_ops`：dql/dml/ddl/dcl/tcl/utility/all，为空时 SQL 严格只读。
+///
+/// Redis 不参与分类：所有非空命令默认放行，`allow_ops` 对其无效。
+///
+/// @author 张磊
+pub fn check_with_ops(db_type: &str, query: &str, allow_ops: &[String]) -> Result<(), String> {
     if db_type == "redis" {
-        check_redis(query)
-    } else {
-        check_sql(query)
+        return check_redis(query);
+    }
+    check_sql(query, &AllowedOps { ops: allow_ops })
+}
+
+/// 已放行类别的查询封装；`all` 等价于全部类别。
+struct AllowedOps<'a> {
+    ops: &'a [String],
+}
+
+impl AllowedOps<'_> {
+    /// 判断某个类别是否已放行；`all` 放行所有类别。
+    ///
+    /// @author 张磊
+    fn has(&self, category: &str) -> bool {
+        self.ops
+            .iter()
+            .any(|op| op.as_str() == category || op.as_str() == "all")
+    }
+
+    /// 是否放行了任意写类别（用于末尾分号与多语句处理）。
+    ///
+    /// @author 张磊
+    fn any_write(&self) -> bool {
+        self.ops.iter().any(|op| {
+            matches!(
+                op.as_str(),
+                "dml" | "ddl" | "dcl" | "tcl" | "utility" | "all"
+            )
+        })
     }
 }
 
-// 常量数组：`[元素类型; 长度]` 中的长度是编译期常量。
-// `&str` 是字符串切片，数组存的是指向静态字符串的借用。
-const SQL_ALLOWED: [&str; 6] = ["SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "WITH"];
+/// 把 SQL 首关键字映射到操作类别：
+///
+/// - dql：查询（SELECT/VALUES/TABLE/SHOW/DESCRIBE/EXPLAIN/WITH）
+/// - dml：数据变更（INSERT/UPDATE/DELETE/MERGE/REPLACE/COPY）
+/// - ddl：结构定义（CREATE/ALTER/DROP/TRUNCATE/RENAME/COMMENT/ATTACH/DETACH/REFRESH/SECURITY）
+/// - dcl：权限控制（GRANT/REVOKE）
+/// - tcl：事务与锁控制（BEGIN/START/COMMIT/ROLLBACK/SAVEPOINT/RELEASE/LOCK/UNLOCK/DECLARE）
+/// - utility：会话、维护、过程调用等管理类（SET/USE/CALL/EXECUTE/VACUUM/ANALYZE/...）
+///
+/// @author 张磊
+fn sql_category(word: &str) -> Option<&'static str> {
+    match word {
+        // DQL
+        "SELECT" | "VALUES" | "TABLE" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "WITH" => {
+            Some("dql")
+        }
+        // DML
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE" | "COPY" => Some("dml"),
+        // DDL
+        "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" | "COMMENT" | "ATTACH" | "DETACH"
+        | "REFRESH" | "SECURITY" => Some("ddl"),
+        // DCL
+        "GRANT" | "REVOKE" => Some("dcl"),
+        // TCL
+        "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "LOCK" | "UNLOCK"
+        | "DECLARE" => Some("tcl"),
+        // Utility
+        "SET" | "USE" | "CALL" | "EXECUTE" | "EXEC" | "DO" | "VACUUM" | "ANALYZE" | "REINDEX"
+        | "PRAGMA" | "PREPARE" | "DEALLOCATE" | "DISCARD" | "LISTEN" | "NOTIFY" | "UNLISTEN"
+        | "LOAD" | "CLUSTER" | "CHECKPOINT" | "KILL" | "FLUSH" | "RESET" | "SHUTDOWN"
+        | "INSTALL" | "UNINSTALL" | "REASSIGN" | "FETCH" | "MOVE" | "CLOSE" => Some("utility"),
+        _ => None,
+    }
+}
 
-const SQL_WRITE_WORDS: [&str; 21] = [
-    "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "CREATE", "DROP", "ALTER", "TRUNCATE",
-    "GRANT", "REVOKE", "CALL", "SET", "LOCK", "COPY", "VACUUM", "REINDEX", "ATTACH", "DETACH",
-    "EXECUTE", "EXEC",
-];
+/// 判断类别是否需要在 `--allow-ops` 中显式放行（dql 默认允许）。
+///
+/// @author 张磊
+fn is_write_category(cat: &str) -> bool {
+    matches!(cat, "dml" | "ddl" | "dcl" | "tcl" | "utility")
+}
 
-fn check_sql(query: &str) -> Result<(), String> {
+fn check_sql(query: &str, allowed: &AllowedOps) -> Result<(), String> {
     // `body` 是 &str（借用原字符串的切片），不会复制整个查询。
     let body = strip_leading_comments(query).trim();
     if body.is_empty() {
-        // 错误信息需要 String，因此把字面量转成 String。
-        return Err("empty query is not allowed in read-only mode".to_string());
+        return Err("empty query is not allowed".to_string());
     }
+
+    // 放开任意写类别后允许语句末尾一个分号，但仍拒绝多语句。
+    let body = if allowed.any_write() {
+        body.strip_suffix(';').map(str::trim).unwrap_or(body)
+    } else {
+        body
+    };
     // 单引号传 char（字符），双引号传 &str（字符串）。
     if body.contains(';') {
-        return Err("multiple statements are not allowed in read-only mode".to_string());
+        return Err("multiple statements are not allowed".to_string());
     }
 
     let first = first_keyword(body);
     if first.is_empty() {
-        return Err("unable to determine statement type in read-only mode".to_string());
-    }
-    // `first` 是 String，数组里是 &str。
-    // as_str() 把 String 借用成 &str；contains 需要 &&str，所以再取引用。
-    if !SQL_ALLOWED.contains(&first.as_str()) {
-        return Err(format!(
-            "statement {first} is not allowed in read-only mode (allowed: SELECT, SHOW, DESCRIBE, EXPLAIN, WITH)"
-        ));
+        return Err("unable to determine statement type".to_string());
     }
 
     // 把整条语句按“非字母数字下划线”切成单词并转大写。
     let toks = words(&body.to_uppercase());
+    let mut category = sql_category(&first);
+    // SET TRANSACTION 归入 TCL；其余 SET 归入 utility。
+    if first == "SET" && toks.len() > 1 && toks[1] == "TRANSACTION" {
+        category = Some("tcl");
+    }
 
-    // 对首关键字再次做模式匹配。
-    match first.as_str() {
-        "WITH" | "EXPLAIN" => {
-            // `&toks` 借用 Vec 进行迭代，不移动所有权。
-            for w in &toks {
-                if SQL_WRITE_WORDS.contains(&w.as_str()) {
+    match category {
+        Some("dql") => check_read_query(&first, &toks, allowed),
+        Some(cat) => {
+            if allowed.has(cat) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "statement {first} ({cat}) is not allowed (default is read-only; pass --allow-ops {cat} to allow it)"
+                ))
+            }
+        }
+        // 未识别的厂商语句只有 all 才放行。
+        None => {
+            if allowed.has("all") {
+                Ok(())
+            } else {
+                Err(format!(
+                    "statement {first} is not allowed (default is read-only; pass --allow-ops all if you really need it)"
+                ))
+            }
+        }
+    }
+}
+
+/// `EXPLAIN` 的选项词，扫描语句体前需要跳过，
+/// 避免把 `ANALYZE` 等选项误判为 utility 操作。
+const EXPLAIN_OPTIONS: [&str; 17] = [
+    "ANALYZE", "VERBOSE", "COSTS", "BUFFERS", "TIMING", "SUMMARY", "SETTINGS", "WAL", "FORMAT",
+    "TRUE", "FALSE", "ON", "OFF", "JSON", "TEXT", "XML", "YAML",
+];
+
+/// 校验 DQL 语句：默认允许，但拦截其中的写操作与危险导出。
+fn check_read_query(first: &str, toks: &[String], allowed: &AllowedOps) -> Result<(), String> {
+    // WITH / EXPLAIN 的语句体可能真正执行写入，必须扫描语句体。
+    // EXPLAIN 的选项（ANALYZE/VERBOSE/BUFFERS 等）不是操作，跳过它们再从真正的语句开始扫描。
+    if first == "WITH" || first == "EXPLAIN" {
+        let mut start = 0;
+        if first == "EXPLAIN" {
+            start = 1;
+            while start < toks.len() && EXPLAIN_OPTIONS.contains(&toks[start].as_str()) {
+                start += 1;
+            }
+        }
+        for word in &toks[start..] {
+            if let Some(cat) = sql_category(word) {
+                if is_write_category(cat) && !allowed.has(cat) {
                     return Err(format!(
-                        "{first} query contains write operation {w}, denied in read-only mode"
+                        "{first} query contains {cat} operation {word}; pass --allow-ops {cat} to allow it (default is read-only)"
                     ));
                 }
             }
         }
-        "SELECT" => {
-            if has_locking_clause(&toks) {
-                return Err(
-                    "locking reads (FOR UPDATE / FOR SHARE / LOCK IN SHARE MODE) are not allowed in read-only mode"
-                        .to_string(),
-                );
-            }
-            // 两个条件用 || 连接，任一命中就拒绝。
-            if has_sequence(&toks, &["INTO", "OUTFILE"])
-                || has_sequence(&toks, &["INTO", "DUMPFILE"])
-            {
-                return Err("SELECT INTO file is not allowed in read-only mode".to_string());
-            }
-        }
-        // `_` 匹配剩余所有情况。
-        _ => {}
+    }
+
+    if first == "SELECT" && has_locking_clause(toks) && !allowed.has("dml") {
+        return Err(
+            "locking reads (FOR UPDATE / FOR SHARE / LOCK IN SHARE MODE) require --allow-ops dml"
+                .to_string(),
+        );
+    }
+    // 两个条件用 || 连接，任一命中就拒绝。
+    if has_sequence(toks, &["INTO", "OUTFILE"]) || has_sequence(toks, &["INTO", "DUMPFILE"]) {
+        return Err("SELECT INTO file is not allowed".to_string());
     }
     Ok(())
 }
@@ -162,75 +275,23 @@ fn has_sequence(toks: &[String], seq: &[&str]) -> bool {
         .any(|win| win.iter().zip(seq.iter()).all(|(a, b)| a.as_str() == *b))
 }
 
-const REDIS_READ_ONLY: [&str; 42] = [
-    "GET",
-    "MGET",
-    "STRLEN",
-    "GETRANGE",
-    "EXISTS",
-    "TYPE",
-    "TTL",
-    "PTTL",
-    "SCAN",
-    "RANDOMKEY",
-    "DBSIZE",
-    "PING",
-    "ECHO",
-    "INFO",
-    "TIME",
-    "MEMORY",
-    "HGET",
-    "HMGET",
-    "HGETALL",
-    "HKEYS",
-    "HVALS",
-    "HLEN",
-    "HEXISTS",
-    "HSCAN",
-    "LLEN",
-    "LRANGE",
-    "LINDEX",
-    "SMEMBERS",
-    "SISMEMBER",
-    "SCARD",
-    "SSCAN",
-    "ZRANGE",
-    "ZREVRANGE",
-    "ZRANGEBYSCORE",
-    "ZSCORE",
-    "ZCARD",
-    "ZCOUNT",
-    "ZSCAN",
-    "XLEN",
-    "XRANGE",
-    "XREVRANGE",
-    "HSTRLEN",
-];
-
+/// Redis 不参与 SQL 操作分类，只校验命令非空；所有命令默认放行。
 fn check_redis(query: &str) -> Result<(), String> {
     // split_whitespace 按任意空白切分，返回迭代器。
-    let mut parts = query.split_whitespace();
-
-    // let-else：模式匹配失败时必须走 else 分支，而 else 分支必须“发散”
-    // （return / break / panic），这样后续代码才能安全使用 first。
-    let Some(first) = parts.next() else {
-        return Err("empty command is not allowed in read-only mode".to_string());
-    };
-
-    // trim_matches 接收闭包，去掉首尾的引号；然后转大写。
-    let cmd = first.trim_matches(|c| c == '"' || c == '\'').to_uppercase();
-    if !REDIS_READ_ONLY.contains(&cmd.as_str()) {
-        return Err(format!(
-            "Redis command {cmd} is not allowed in read-only mode"
-        ));
+    if query.split_whitespace().next().is_none() {
+        return Err("empty command is not allowed".to_string());
     }
     Ok(())
 }
 
-// 测试模块：只读规则的正反用例。
+// 测试模块：只读规则与 --allow-ops 放行的正反用例。
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ops(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
 
     #[test]
     fn sql_whitelist() {
@@ -275,29 +336,157 @@ mod tests {
     }
 
     #[test]
-    fn redis_whitelist() {
+    fn allow_ops_categories() {
+        let cases: [(&str, &str, &[&str], bool); 27] = [
+            ("dml insert", "insert into t values (1)", &["dml"], true),
+            ("dml update", "update t set a = 1", &["dml"], true),
+            (
+                "dml delete trailing semicolon",
+                "delete from t where id = 1;",
+                &["dml"],
+                true,
+            ),
+            (
+                "dml does not allow ddl",
+                "create table t(id int)",
+                &["dml"],
+                false,
+            ),
+            (
+                "ddl create database",
+                "create database trae",
+                &["ddl"],
+                true,
+            ),
+            (
+                "ddl does not allow dml",
+                "insert into t values (1)",
+                &["ddl"],
+                false,
+            ),
+            (
+                "all allows both",
+                "insert into t values (1)",
+                &["all"],
+                true,
+            ),
+            ("all allows ddl", "drop table t", &["all"], true),
+            ("dcl grant", "grant select on t to u", &["dcl"], true),
+            (
+                "ddl does not allow dcl",
+                "grant select on t to u",
+                &["ddl"],
+                false,
+            ),
+            ("tcl commit", "commit", &["tcl"], true),
+            ("tcl begin", "begin", &["tcl"], true),
+            (
+                "tcl lock table",
+                "lock table t in exclusive mode",
+                &["tcl"],
+                true,
+            ),
+            (
+                "tcl set transaction",
+                "set transaction read write",
+                &["tcl"],
+                true,
+            ),
+            (
+                "utility set",
+                "set search_path = public",
+                &["utility"],
+                true,
+            ),
+            (
+                "tcl does not allow utility set",
+                "set search_path = public",
+                &["tcl"],
+                false,
+            ),
+            ("utility vacuum", "vacuum t", &["utility"], true),
+            ("ddl rename", "rename table a to b", &["ddl"], true),
+            (
+                "all allows unknown statement",
+                "dbcc checkdb",
+                &["all"],
+                true,
+            ),
+            ("unknown statement denied", "dbcc checkdb", &["ddl"], false),
+            ("dql select always allowed", "select 1", &["dql"], true),
+            (
+                "multi statement still denied",
+                "insert into t values (1); delete from t",
+                &["dml"],
+                false,
+            ),
+            (
+                "with insert allowed by dml",
+                "with x as (select 1) insert into t select * from x",
+                &["dml"],
+                true,
+            ),
+            (
+                "with insert denied without dml",
+                "with x as (select 1) insert into t select * from x",
+                &["ddl"],
+                false,
+            ),
+            (
+                "explain analyze delete allowed by dml",
+                "explain analyze delete from t",
+                &["dml"],
+                true,
+            ),
+            (
+                "locking read allowed by dml",
+                "select * from t for update",
+                &["dml"],
+                true,
+            ),
+            (
+                "locking read denied without dml",
+                "select * from t for update",
+                &[],
+                false,
+            ),
+        ];
+        for (name, query, allowed, want) in cases {
+            let got = check_with_ops("mysql", query, &ops(allowed)).is_ok();
+            assert_eq!(got, want, "{name}: query {query:?} with {allowed:?}");
+        }
+
+        // 无论放行哪些类别，SELECT ... INTO 文件始终拒绝。
+        assert!(check_with_ops(
+            "mysql",
+            "select * into outfile '/tmp/x' from t",
+            &ops(&["all"])
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn redis_all_commands() {
         for q in [
             "GET user:1",
             "PING",
-            "MGET a b",
-            "HGET user:1 name",
             "HGETALL user:1",
             "SCAN 0 MATCH user:* COUNT 10",
-            "TTL k",
-            "TYPE k",
-            "EXISTS k",
-        ] {
-            assert!(check("redis", q).is_ok(), "{q} should be allowed");
-        }
-        for q in [
             "SET k v",
             "DEL k",
+            "HSET h f v",
             "FLUSHALL",
             "EVAL \"return 1\" 0",
             "KEYS *",
-            "",
         ] {
-            assert!(check("redis", q).is_err(), "{q} should be denied");
+            for allow in [&[][..], &["dml"][..], &["all"][..]] {
+                assert!(
+                    check_with_ops("redis", q, &ops(allow)).is_ok(),
+                    "{q} should be allowed with {allow:?}"
+                );
+            }
         }
+        // 空命令仍然拒绝。
+        assert!(check("redis", "   ").is_err());
     }
 }

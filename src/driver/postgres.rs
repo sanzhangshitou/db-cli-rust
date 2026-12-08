@@ -30,7 +30,10 @@ impl Driver for PostgresDriver {
             Client::connect(&url, NoTls).map_err(|e| classify_postgres(&e, Stage::Open))?;
 
         // 会话级加固（尽力而为）：只读事务 + 服务端语句超时。
-        let _ = client.batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
+        // 默认只读；传 --allow-ops dml/ddl 等写类别后不再设置会话只读。
+        if cfg.read_only {
+            let _ = client.batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
+        }
         let _ = client.batch_execute(&format!("SET statement_timeout = {}", cfg.timeout * 1000));
 
         self.client = Some(client);
