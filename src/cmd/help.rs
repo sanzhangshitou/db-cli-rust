@@ -10,7 +10,7 @@ use std::io::Write;
 use serde_json::json;
 
 /// CLI 版本号：--help / --schema 都从这里取值，避免多处修改。
-pub const VERSION: &str = "1.0.1";
+pub const VERSION: &str = "1.1.1";
 
 const USAGE: &str = "dbcli --type <type> [--host <host>] [--port <port>] [--user <user>] [--pwd <pwd>] [--database <db>] [--allow-ops <ops>] --query <query>";
 

@@ -45,8 +45,8 @@ make check    # lint + test
 推送标签即自动构建并发布到 GitHub Release（`.github/workflows/release.yml`）：
 
 ```bash
-git tag v1.0.2
-git push origin v1.0.2
+git tag v1.1.1
+git push origin v1.1.1
 ```
 
 | 平台 | 附件 | 解压后 |

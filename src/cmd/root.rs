@@ -431,7 +431,7 @@ mod tests {
         let (code, out) = run_args(&["--help", "--format", "text"]);
         assert_eq!(code, 0);
         assert!(out.contains("USAGE"), "{out}");
-        assert!(out.contains("dbcli v1.0.1"), "{out}");
+        assert!(out.contains("dbcli v1.1.1"), "{out}");
         assert!(out.contains("SQL READ-ONLY BY DEFAULT"), "{out}");
         assert!(out.contains("--allow-ops"), "{out}");
     }
